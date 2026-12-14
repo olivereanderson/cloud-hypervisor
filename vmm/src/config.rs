@@ -3370,7 +3370,9 @@ impl VmConfig {
                 return Err(ValidationError::TdxNoCpuHotplug);
             }
             let has_tdx_measurements = self.platform.as_ref().is_some_and(|p| {
-                p.tdx_mrconfigid.is_some() || p.tdx_mrowner.is_some() || p.tdx_mrownerconfig.is_some()
+                p.tdx_mrconfigid.is_some()
+                    || p.tdx_mrowner.is_some()
+                    || p.tdx_mrownerconfig.is_some()
             });
             if has_tdx_measurements && !tdx_enabled {
                 return Err(ValidationError::TdxMeasurementWithoutTdx);

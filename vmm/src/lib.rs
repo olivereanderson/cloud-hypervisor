@@ -1729,8 +1729,26 @@ impl Vmm {
             };
 
             let phys_bits = vm::physical_bits(hypervisor, max_phys_bits);
+            let topology = {
+                let config = vm_config.lock().unwrap();
+                let boot_vcpus = config.cpus.boot_vcpus as u16;
+                config
+                    .cpus
+                    .topology
+                    .as_ref()
+                    .map(|t| {
+                        (
+                            t.threads_per_core,
+                            t.cores_per_die,
+                            t.dies_per_package,
+                            t.packages,
+                        )
+                    })
+                    .unwrap_or((1, boot_vcpus, 1, 1))
+            };
 
             arch::generate_common_cpuid(
+                topology,
                 hypervisor,
                 &arch::CpuidConfig {
                     phys_bits,
@@ -2036,6 +2054,20 @@ impl Vmm {
         // mostly about feature compatibility.
         let dest_cpuid = &{
             let vm_config = &src_vm_config.lock().unwrap();
+            let boot_vcpus = vm_config.cpus.boot_vcpus as u16;
+            let topology = vm_config
+                .cpus
+                .topology
+                .as_ref()
+                .map(|t| {
+                    (
+                        t.threads_per_core,
+                        t.cores_per_die,
+                        t.dies_per_package,
+                        t.packages,
+                    )
+                })
+                .unwrap_or((1, boot_vcpus, 1, 1));
 
             if vm_config.cpus.features.amx {
                 // Need to enable AMX tile state components before generating common cpuid
@@ -2049,6 +2081,7 @@ impl Vmm {
                 vm::physical_bits(self.hypervisor.as_ref(), vm_config.cpus.max_phys_bits);
 
             arch::generate_common_cpuid(
+                topology,
                 self.hypervisor.as_ref(),
                 &arch::CpuidConfig {
                     phys_bits,

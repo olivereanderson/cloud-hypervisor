@@ -1023,8 +1023,21 @@ impl CpuManager {
 
         #[cfg(target_arch = "x86_64")]
         let cpuid = {
+            let topology = config
+                .topology
+                .as_ref()
+                .map(|t| {
+                    (
+                        t.threads_per_core,
+                        t.cores_per_die,
+                        t.dies_per_package,
+                        t.packages,
+                    )
+                })
+                .unwrap_or((1, config.boot_vcpus as u16, 1, 1));
             let phys_bits = physical_bits(hypervisor.as_ref(), config.max_phys_bits);
             arch::generate_common_cpuid(
+                topology,
                 hypervisor.as_ref(),
                 &arch::CpuidConfig {
                     phys_bits,

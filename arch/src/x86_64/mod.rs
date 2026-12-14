@@ -700,6 +700,7 @@ impl CpuidFeatureEntry {
 /// An error is returned when the CPUID entries obtained from the hypervisor do not satisfy the requirements
 /// to apply the selected CPU profile.
 pub fn generate_common_cpuid(
+    topology: (u16, u16, u16, u16),
     hypervisor: &dyn hypervisor::Hypervisor,
     config: &CpuidConfig,
     #[cfg(feature = "tdx")] vm: Option<&dyn hypervisor::Vm>,
