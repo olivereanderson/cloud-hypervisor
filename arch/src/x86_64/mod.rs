@@ -776,7 +776,7 @@ pub fn generate_common_cpuid(
         Vec::new()
     };
 
-    let cpuid_host = required_common_cpuid_updates(
+    let mut cpuid_host = required_common_cpuid_updates(
         cpuid,
         config,
         #[cfg(feature = "kvm")]
@@ -789,6 +789,23 @@ pub fn generate_common_cpuid(
         return Err(Error::CpuProfileTdxIncompatibility.into());
     }
 
+    if config.tdx {
+        update_cpuid_topology(
+            &mut cpuid_host,
+            topology.0,
+            topology.1,
+            topology.2,
+            topology.3,
+            CpuVendor::Intel,
+            1,
+        );
+
+        CpuidPatch::set_cpuid_reg(&mut cpuid_host, 0xb, Some(0), CpuidReg::EDX, 0);
+        CpuidPatch::set_cpuid_reg(&mut cpuid_host, 0xb, Some(1), CpuidReg::EDX, 0);
+        CpuidPatch::set_cpuid_reg(&mut cpuid_host, 0x1f, Some(0), CpuidReg::EDX, 0);
+        CpuidPatch::set_cpuid_reg(&mut cpuid_host, 0x1f, Some(1), CpuidReg::EDX, 0);
+        CpuidPatch::set_cpuid_reg(&mut cpuid_host, 0x1f, Some(2), CpuidReg::EDX, 0);
+    }
     // If we want to apply a CPU profile we need to check that it remains compatible with `cpuid_host`
     if is_non_host_profile {
         CpuidFeatureEntry::check_cpuid_compatibility_with_descriptions(
