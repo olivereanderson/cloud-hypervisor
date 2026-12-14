@@ -1536,6 +1536,7 @@ impl vm::Vm for KvmVm {
         // `KVM_TDX_INIT_VM` only accepts the configurable leaves reported by
         // `KVM_TDX_CAPABILITIES`; filter a copy of `cpuid` just for this call.
         let mut filtered_cpuid = cpuid.to_vec();
+        /*
         for entry in &mut filtered_cpuid {
             let function = entry.function;
             let index = entry.index;
@@ -1564,7 +1565,8 @@ impl vm::Vm for KvmVm {
                 entry.ecx &= !(1 << 5);
             }
         }
-        // self.tdx_filter_cpuid(&mut filtered_cpuid, &tdx_capabilities)?;
+        */
+        self.tdx_filter_cpuid(&mut filtered_cpuid, &tdx_capabilities)?;
 
         // XFAM/ATTRIBUTES requested for the TD, inferred from the guest CPUID view.
         let xfam = tdx_xfam_from_cpuid(&cpuid);
