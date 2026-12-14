@@ -1536,7 +1536,35 @@ impl vm::Vm for KvmVm {
         // `KVM_TDX_INIT_VM` only accepts the configurable leaves reported by
         // `KVM_TDX_CAPABILITIES`; filter a copy of `cpuid` just for this call.
         let mut filtered_cpuid = cpuid.to_vec();
-        self.tdx_filter_cpuid(&mut filtered_cpuid, &tdx_capabilities)?;
+        for entry in &mut filtered_cpuid {
+            let function = entry.function;
+            let index = entry.index;
+            if let Some(cpuid_cap) = tdx_capabilities
+                .cpuid
+                .entries
+                .iter()
+                .find(|e| e.function == function && e.index == index)
+            {
+                entry.eax &= cpuid_cap.eax;
+                entry.ebx &= cpuid_cap.ebx;
+                entry.ecx &= cpuid_cap.ecx;
+                entry.edx &= cpuid_cap.edx;
+            }
+            // TODO: Mask out VMX? Seems like this is not necessary because the TDX
+            // CAPABILITIES do not mark them as configurable? Maybe still best though?
+
+            // if function == 1 && index == 0 {
+            //     entry.ecx != (1 << 5);
+            // }
+            if function == 7 && index == 0 {
+                // The TDX module rejects TSX (HLE bit 4, RTM bit 11 in EBX) and
+                // WAITPKG (bit 5 in ECX); clear them like the kernel's
+                // tdx_clear_unsupported_cpuid().
+                entry.ebx &= !((1 << 4) | (1 << 11));
+                entry.ecx &= !(1 << 5);
+            }
+        }
+        // self.tdx_filter_cpuid(&mut filtered_cpuid, &tdx_capabilities)?;
 
         // XFAM/ATTRIBUTES requested for the TD, inferred from the guest CPUID view.
         let xfam = tdx_xfam_from_cpuid(&cpuid);
