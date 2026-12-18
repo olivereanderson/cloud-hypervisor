@@ -1084,6 +1084,7 @@ impl CpuManager {
                     kvm_hyperv: config.kvm_hyperv,
                     kvm_hint_realtime: config.kvm_hint_realtime,
                     amx: config.features.amx,
+                    topology: config.topology_as_tuple(),
                     nested: config.nested,
                     cpuid_overrides: config.cpuid_overrides.clone(),
                 },

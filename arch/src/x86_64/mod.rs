@@ -106,6 +106,7 @@ pub struct CpuidConfig {
     pub kvm_hint_realtime: bool,
     pub amx: bool,
     pub nested: bool,
+    pub topology: (u16, u16, u16, u16),
     pub cpuid_overrides: Box<[CpuidOverride]>,
 }
 
@@ -908,6 +909,7 @@ pub fn generate_common_cpuid(
     let mut cpuid = hypervisor
         .get_supported_cpuid()
         .map_err(Error::CpuidGetSupported)?;
+    let cpu_vendor = hypervisor.get_cpu_vendor();
 
     // Copy CPU identification string
     for i in 0x8000_0002..=0x8000_0004 {
@@ -931,6 +933,7 @@ pub fn generate_common_cpuid(
         required_common_cpuid_updates(
             cpuid_profile,
             config,
+            cpu_vendor,
             #[cfg(feature = "kvm")]
             hypervisor.hypervisor_type(),
         )
@@ -941,6 +944,7 @@ pub fn generate_common_cpuid(
     let cpuid_host = required_common_cpuid_updates(
         cpuid,
         config,
+        cpu_vendor,
         #[cfg(feature = "kvm")]
         hypervisor.hypervisor_type(),
     );
@@ -1030,6 +1034,7 @@ pub fn generate_required_msr_updates(
 fn required_common_cpuid_updates(
     mut cpuid: Vec<CpuIdEntry>,
     config: &CpuidConfig,
+    cpu_vendor: CpuVendor,
     #[cfg(feature = "kvm")] hypervisor_type: hypervisor::HypervisorType,
 ) -> Vec<CpuIdEntry> {
     #[allow(unused_mut)]
@@ -1071,6 +1076,7 @@ fn required_common_cpuid_updates(
     }
 
     CpuidPatch::patch_cpuid(&mut cpuid, &cpuid_patches);
+    update_common_cpuid_topology(&mut cpuid, config.topology, cpu_vendor);
 
     // Update some existing CPUID
     for entry in cpuid.iter_mut() {
@@ -1213,6 +1219,159 @@ fn required_common_cpuid_updates(
     cpuid
 }
 
+fn update_common_cpuid_topology(
+    cpuid: &mut Vec<CpuIdEntry>,
+    topology: (u16, u16, u16, u16),
+    cpu_vendor: CpuVendor,
+) {
+    let (threads_per_core, cores_per_die, dies_per_package, _packages) = topology;
+    // Note: the topology defined here is per "package" (~NUMA node).
+    let thread_width = u16::BITS - (threads_per_core - 1).leading_zeros();
+    let core_width = u16::BITS - (cores_per_die - 1).leading_zeros() + thread_width;
+    let die_width = u16::BITS - (dies_per_package - 1).leading_zeros() + core_width;
+
+    // The very old way: a flat number of logical CPUs per package: CPUID.1H:EBX[23:16] bits.
+    let threads_per_die = u32::from(cores_per_die) * u32::from(threads_per_core);
+    let threads_per_package = u32::from(dies_per_package) * threads_per_die;
+    let mut cpu_ebx = CpuidPatch::get_cpuid_reg(cpuid, 0x1, None, CpuidReg::EBX).unwrap_or(0);
+    cpu_ebx &= 0xff00_ffff;
+    cpu_ebx |= threads_per_package.min(0xff) << 16;
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1, None, CpuidReg::EBX, cpu_ebx);
+
+    let mut cpu_edx = CpuidPatch::get_cpuid_reg(cpuid, 0x1, None, CpuidReg::EDX).unwrap_or(0);
+    cpu_edx |= 1 << 28;
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1, None, CpuidReg::EDX, cpu_edx);
+
+    // The legacy way: threads+cores per package.
+    // CPU Topology leaf 0xb
+    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(0), CpuidReg::EAX, thread_width);
+    CpuidPatch::set_cpuid_reg(
+        cpuid,
+        0xb,
+        Some(0),
+        CpuidReg::EBX,
+        u32::from(threads_per_core),
+    );
+    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(0), CpuidReg::ECX, 1 << 8);
+
+    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(1), CpuidReg::EAX, die_width);
+    CpuidPatch::set_cpuid_reg(
+        cpuid,
+        0xb,
+        Some(1),
+        CpuidReg::EBX,
+        threads_per_package.min(u32::from(u16::MAX)),
+    );
+    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(1), CpuidReg::ECX, 1 | (2 << 8));
+
+    // The modern way: many-level hierarchy (but we here only support four levels).
+    // CPU Topology leaf 0x1f
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(0), CpuidReg::EAX, thread_width);
+    CpuidPatch::set_cpuid_reg(
+        cpuid,
+        0x1f,
+        Some(0),
+        CpuidReg::EBX,
+        u32::from(threads_per_core),
+    );
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(0), CpuidReg::ECX, 1 << 8);
+
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(1), CpuidReg::EAX, core_width);
+    CpuidPatch::set_cpuid_reg(
+        cpuid,
+        0x1f,
+        Some(1),
+        CpuidReg::EBX,
+        threads_per_die.min(u32::from(u16::MAX)),
+    );
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(1), CpuidReg::ECX, 1 | (2 << 8));
+
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(2), CpuidReg::EAX, die_width);
+    CpuidPatch::set_cpuid_reg(
+        cpuid,
+        0x1f,
+        Some(2),
+        CpuidReg::EBX,
+        threads_per_package.min(u32::from(u16::MAX)),
+    );
+    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(2), CpuidReg::ECX, 2 | (5 << 8));
+
+    // The cache topology in CPUID 0x4 (Intel) and 0x8000001d (AMD) comes
+    // from the host and its sharing widths are expressed in the host APIC
+    // numbering. A width beyond the guest die makes the guest kernel merge
+    // vCPUs across dies into one cache domain, which misleads scheduling
+    // decisions. Clamp the max addressable IDs sharing each cache to one
+    // die and never widen beyond what the host reports. The max
+    // addressable core IDs per package in leaf 0x4 (Intel) is rewritten
+    // with the guest value.
+    let die_ids = max_addressable_ids(core_width, CACHE_SHARING_MASK);
+    for entry in cpuid.iter_mut() {
+        if entry.function != 0x4 && entry.function != 0x8000_001d {
+            continue;
+        }
+        if entry.eax & CACHE_TYPE_MASK == 0 {
+            continue;
+        }
+        let sharing = ((entry.eax >> CACHE_SHARING_SHIFT) & CACHE_SHARING_MASK).min(die_ids);
+        entry.eax &= !(CACHE_SHARING_MASK << CACHE_SHARING_SHIFT);
+        entry.eax |= sharing << CACHE_SHARING_SHIFT;
+        if entry.function == 0x4 {
+            let core_ids = max_addressable_ids(die_width - thread_width, CACHE_CORE_IDS_MASK);
+            entry.eax &= !(CACHE_CORE_IDS_MASK << CACHE_CORE_IDS_SHIFT);
+            entry.eax |= core_ids << CACHE_CORE_IDS_SHIFT;
+        }
+    }
+
+    if matches!(cpu_vendor, CpuVendor::AMD) {
+        let cpu_ebx = CpuidPatch::get_cpuid_reg(cpuid, 0x8000_001e, Some(0), CpuidReg::EBX)
+            .unwrap_or(0)
+            & 0xffff00ff;
+
+        CpuidPatch::set_cpuid_reg(
+            cpuid,
+            0x8000_001e,
+            Some(0),
+            CpuidReg::EBX,
+            cpu_ebx | (u32::from(threads_per_core - 1).min(0xff) << 8),
+        );
+
+        let cpu_ecx = CpuidPatch::get_cpuid_reg(cpuid, 0x8000_001e, Some(0), CpuidReg::ECX)
+            .unwrap_or(0)
+            & (!(0x7 << 8));
+
+        let nodes_per_processor = u32::from(dies_per_package - 1).min(0x7);
+
+        CpuidPatch::set_cpuid_reg(
+            cpuid,
+            0x8000_001e,
+            Some(0),
+            CpuidReg::ECX,
+            cpu_ecx | (nodes_per_processor << 8),
+        );
+        CpuidPatch::set_cpuid_reg(cpuid, 0x8000_001e, Some(0), CpuidReg::EDX, 0);
+        if threads_per_package > 1 {
+            let ecx =
+                CpuidPatch::get_cpuid_reg(cpuid, 0x8000_0001, Some(0), CpuidReg::ECX).unwrap_or(0);
+            CpuidPatch::set_cpuid_reg(
+                cpuid,
+                0x8000_0001,
+                Some(0),
+                CpuidReg::ECX,
+                ecx | (1u32 << 1) | (1u32 << 22),
+            );
+            CpuidPatch::set_cpuid_reg(
+                cpuid,
+                0x8000_0008,
+                Some(0),
+                CpuidReg::ECX,
+                (die_width.min(0xf) << 12) | (threads_per_package - 1).min(0xff),
+            );
+        } else {
+            CpuidPatch::set_cpuid_reg(cpuid, 0x8000_0008, Some(0), CpuidReg::ECX, 0u32);
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 pub fn configure_vcpu(
     vcpu: &dyn hypervisor::Vcpu,
@@ -1225,31 +1384,17 @@ pub fn configure_vcpu(
     nested: bool,
     setup_registers: bool,
 ) -> super::Result<()> {
-    let x2apic_id = get_x2apic_id(id, Some(topology));
-
     // Per vCPU CPUID changes; common are handled via generate_common_cpuid()
     let mut cpuid = cpuid;
-    CpuidPatch::set_cpuid_reg(&mut cpuid, 0xb, None, CpuidReg::EDX, x2apic_id);
-    CpuidPatch::set_cpuid_reg(&mut cpuid, 0x1f, None, CpuidReg::EDX, x2apic_id);
-    if matches!(cpu_vendor, CpuVendor::AMD) {
-        CpuidPatch::set_cpuid_reg(&mut cpuid, 0x8000_001e, Some(0), CpuidReg::EAX, x2apic_id);
-    }
-
-    // Set ApicId in cpuid for each vcpu - found in cpuid ebx when eax = 1
-    let mut apic_id_patched = false;
     for entry in &mut cpuid {
-        if entry.function == 1 {
-            entry.ebx &= 0xffffff;
-            entry.ebx |= x2apic_id << 24;
-            apic_id_patched = true;
-            if matches!(cpu_vendor, CpuVendor::Intel) {
-                if !nested {
-                    // Disable nested virtualization for Intel
-                    entry.ecx &= !(1 << VMX_ECX_BIT);
-                }
-                break;
+        if entry.function == 1 && matches!(cpu_vendor, CpuVendor::Intel) {
+            if !nested {
+                // Disable nested virtualization for Intel
+                entry.ecx &= !(1 << VMX_ECX_BIT);
             }
+            break;
         }
+
         if entry.function == 0x8000_0001 {
             if !nested {
                 // Disable the nested virtualization for AMD
@@ -1258,9 +1403,8 @@ pub fn configure_vcpu(
             break;
         }
     }
-    assert!(apic_id_patched);
 
-    update_cpuid_topology(
+    update_individual_cpuid_topology(
         &mut cpuid, topology.0, topology.1, topology.2, topology.3, cpu_vendor, id,
     );
 
@@ -1724,7 +1868,7 @@ fn max_addressable_ids(width: u32, mask: u32) -> u32 {
     ((1u64 << width) - 1).min(mask as u64) as u32
 }
 
-fn update_cpuid_topology(
+fn update_individual_cpuid_topology(
     cpuid: &mut Vec<CpuIdEntry>,
     threads_per_core: u16,
     cores_per_die: u16,
@@ -1743,149 +1887,50 @@ fn update_cpuid_topology(
     let core_width = u16::BITS - (cores_per_die - 1).leading_zeros() + thread_width;
     let die_width = u16::BITS - (dies_per_package - 1).leading_zeros() + core_width;
 
-    // The very old way: a flat number of logical CPUs per package: CPUID.1H:EBX[23:16] bits.
-    let threads_per_die = u32::from(cores_per_die) * u32::from(threads_per_core);
-    let threads_per_package = u32::from(dies_per_package) * threads_per_die;
     let mut cpu_ebx = CpuidPatch::get_cpuid_reg(cpuid, 0x1, None, CpuidReg::EBX).unwrap_or(0);
-    cpu_ebx &= 0x0000_ffff;
-    cpu_ebx |= (x2apic_id << 24) | (threads_per_package.min(0xff) << 16);
+    cpu_ebx &= 0x00ff_ffff;
+    cpu_ebx |= x2apic_id << 24;
     CpuidPatch::set_cpuid_reg(cpuid, 0x1, None, CpuidReg::EBX, cpu_ebx);
 
-    let mut cpu_edx = CpuidPatch::get_cpuid_reg(cpuid, 0x1, None, CpuidReg::EDX).unwrap_or(0);
-    cpu_edx |= 1 << 28;
-    CpuidPatch::set_cpuid_reg(cpuid, 0x1, None, CpuidReg::EDX, cpu_edx);
-
-    // The legacy way: threads+cores per package.
-    // CPU Topology leaf 0xb
-    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(0), CpuidReg::EAX, thread_width);
-    CpuidPatch::set_cpuid_reg(
-        cpuid,
-        0xb,
-        Some(0),
-        CpuidReg::EBX,
-        u32::from(threads_per_core),
-    );
-    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(0), CpuidReg::ECX, 1 << 8);
     CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(0), CpuidReg::EDX, x2apic_id);
-
-    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(1), CpuidReg::EAX, die_width);
-    CpuidPatch::set_cpuid_reg(
-        cpuid,
-        0xb,
-        Some(1),
-        CpuidReg::EBX,
-        threads_per_package.min(u32::from(u16::MAX)),
-    );
-    CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(1), CpuidReg::ECX, 1 | (2 << 8));
     CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(1), CpuidReg::EDX, x2apic_id);
 
-    // The modern way: many-level hierarchy (but we here only support four levels).
-    // CPU Topology leaf 0x1f
-    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(0), CpuidReg::EAX, thread_width);
-    CpuidPatch::set_cpuid_reg(
-        cpuid,
-        0x1f,
-        Some(0),
-        CpuidReg::EBX,
-        u32::from(threads_per_core),
-    );
-    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(0), CpuidReg::ECX, 1 << 8);
     CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(0), CpuidReg::EDX, x2apic_id);
-
-    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(1), CpuidReg::EAX, core_width);
-    CpuidPatch::set_cpuid_reg(
-        cpuid,
-        0x1f,
-        Some(1),
-        CpuidReg::EBX,
-        threads_per_die.min(u32::from(u16::MAX)),
-    );
-    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(1), CpuidReg::ECX, 1 | (2 << 8));
     CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(1), CpuidReg::EDX, x2apic_id);
-
-    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(2), CpuidReg::EAX, die_width);
-    CpuidPatch::set_cpuid_reg(
-        cpuid,
-        0x1f,
-        Some(2),
-        CpuidReg::EBX,
-        threads_per_package.min(u32::from(u16::MAX)),
-    );
-    CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(2), CpuidReg::ECX, 2 | (5 << 8));
     CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(2), CpuidReg::EDX, x2apic_id);
-
-    // The cache topology in CPUID 0x4 (Intel) and 0x8000001d (AMD) comes
-    // from the host and its sharing widths are expressed in the host APIC
-    // numbering. A width beyond the guest die makes the guest kernel merge
-    // vCPUs across dies into one cache domain, which misleads scheduling
-    // decisions. Clamp the max addressable IDs sharing each cache to one
-    // die and never widen beyond what the host reports. The max
-    // addressable core IDs per package in leaf 0x4 (Intel) is rewritten
-    // with the guest value.
-    let die_ids = max_addressable_ids(core_width, CACHE_SHARING_MASK);
-    for entry in cpuid.iter_mut() {
-        if entry.function != 0x4 && entry.function != 0x8000_001d {
-            continue;
-        }
-        if entry.eax & CACHE_TYPE_MASK == 0 {
-            continue;
-        }
-        let sharing = ((entry.eax >> CACHE_SHARING_SHIFT) & CACHE_SHARING_MASK).min(die_ids);
-        entry.eax &= !(CACHE_SHARING_MASK << CACHE_SHARING_SHIFT);
-        entry.eax |= sharing << CACHE_SHARING_SHIFT;
-        if entry.function == 0x4 {
-            let core_ids = max_addressable_ids(die_width - thread_width, CACHE_CORE_IDS_MASK);
-            entry.eax &= !(CACHE_CORE_IDS_MASK << CACHE_CORE_IDS_SHIFT);
-            entry.eax |= core_ids << CACHE_CORE_IDS_SHIFT;
-        }
-    }
 
     if matches!(cpu_vendor, CpuVendor::AMD) {
         let pkg_mask = ((1u64 << die_width.min(u32::BITS)) - 1) as u32;
         let core_id = (x2apic_id & pkg_mask)
             .checked_shr(thread_width)
             .unwrap_or(0);
-        let node_id = x2apic_id.checked_shr(core_width).unwrap_or(0);
-        let nodes_per_processor = u32::from(dies_per_package - 1).min(0x7);
 
         CpuidPatch::set_cpuid_reg(cpuid, 0x8000_001e, Some(0), CpuidReg::EAX, x2apic_id);
+        let cpu_ebx = CpuidPatch::get_cpuid_reg(cpuid, 0x8000_001e, Some(0), CpuidReg::EBX)
+            .unwrap_or(0)
+            & (!0xff);
         CpuidPatch::set_cpuid_reg(
             cpuid,
             0x8000_001e,
             Some(0),
             CpuidReg::EBX,
-            (u32::from(threads_per_core - 1).min(0xff) << 8) | (core_id & 0xff),
+            cpu_ebx | (core_id & 0xff),
         );
+
+        let node_id = x2apic_id.checked_shr(core_width).unwrap_or(0);
+        let cpu_edx = CpuidPatch::get_cpuid_reg(cpuid, 0x8000_001e, Some(0), CpuidReg::ECX)
+            .unwrap_or(0)
+            & (!0xff);
         CpuidPatch::set_cpuid_reg(
             cpuid,
             0x8000_001e,
             Some(0),
             CpuidReg::ECX,
-            (nodes_per_processor << 8) | (node_id & 0xff),
+            cpu_edx | (node_id & 0xff),
         );
-        CpuidPatch::set_cpuid_reg(cpuid, 0x8000_001e, Some(0), CpuidReg::EDX, 0);
-        if threads_per_package > 1 {
-            let ecx =
-                CpuidPatch::get_cpuid_reg(cpuid, 0x8000_0001, Some(0), CpuidReg::ECX).unwrap_or(0);
-            CpuidPatch::set_cpuid_reg(
-                cpuid,
-                0x8000_0001,
-                Some(0),
-                CpuidReg::ECX,
-                ecx | (1u32 << 1) | (1u32 << 22),
-            );
-            CpuidPatch::set_cpuid_reg(
-                cpuid,
-                0x8000_0008,
-                Some(0),
-                CpuidReg::ECX,
-                (die_width.min(0xf) << 12) | (threads_per_package - 1).min(0xff),
-            );
-        } else {
-            CpuidPatch::set_cpuid_reg(cpuid, 0x8000_0008, Some(0), CpuidReg::ECX, 0u32);
-        }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use linux_loader::loader::bootparam::boot_e820_entry;
@@ -2279,6 +2324,18 @@ mod tests {
         (eax >> CACHE_SHARING_SHIFT) & CACHE_SHARING_MASK
     }
 
+    fn update_cpuid_topology(
+        cpuid: &mut Vec<CpuIdEntry>,
+        topology: (u16, u16, u16, u16),
+        cpu_vendor: CpuVendor,
+        id: u32,
+    ) {
+        update_common_cpuid_topology(cpuid, topology, cpu_vendor);
+        update_individual_cpuid_topology(
+            cpuid, topology.0, topology.1, topology.2, topology.3, cpu_vendor, id,
+        );
+    }
+
     #[test]
     fn test_update_cpuid_cache_topology_intel() {
         // Guest topology 2:60:1:2, one die spans 128 ID slots for its
@@ -2298,7 +2355,7 @@ mod tests {
             host_cache_subleaf(0x4, 4, 0, 0, 0),
         ];
         let host_l3 = cpuid[3].eax;
-        update_cpuid_topology(&mut cpuid, 2, 60, 1, 2, CpuVendor::Intel, 0);
+        update_cpuid_topology(&mut cpuid, (2, 60, 1, 2), CpuVendor::Intel, 0);
 
         // L1 and L2 fit inside the die, the host values are kept
         assert_eq!(sharing_field(&cpuid, 0x4, 0), 1);
@@ -2357,7 +2414,7 @@ mod tests {
             host_cache_subleaf(0x8000_001d, 4, 0, 0, 0),
         ];
         let host_l3 = cpuid[3].eax;
-        update_cpuid_topology(&mut cpuid, 2, 96, 1, 2, CpuVendor::AMD, 0);
+        update_cpuid_topology(&mut cpuid, (2, 96, 1, 2), CpuVendor::AMD, 0);
 
         assert_eq!(sharing_field(&cpuid, 0x8000_001d, 0), 1);
         assert_eq!(sharing_field(&cpuid, 0x8000_001d, 1), 1);
@@ -2404,7 +2461,7 @@ mod tests {
                 (63 << CACHE_SHARING_SHIFT) | CACHE_SELF_INIT,
             ),
         ];
-        update_cpuid_topology(&mut cpuid, 2, 8, 12, 1, CpuVendor::AMD, 0);
+        update_cpuid_topology(&mut cpuid, (2, 8, 12, 1), CpuVendor::AMD, 0);
 
         // L1 and L2 stay per core even with multiple dies
         assert_eq!(sharing_field(&cpuid, 0x8000_001d, 0), 1);
@@ -2425,7 +2482,7 @@ mod tests {
             3,
             (0xfff << CACHE_SHARING_SHIFT) | CACHE_SELF_INIT,
         )];
-        update_cpuid_topology(&mut cpuid, 2, 3000, 1, 1, CpuVendor::Intel, 0);
+        update_cpuid_topology(&mut cpuid, (2, 3000, 1, 1), CpuVendor::Intel, 0);
 
         assert_eq!(sharing_field(&cpuid, 0x4, 3), 0xfff);
     }
@@ -2453,9 +2510,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        update_cpuid_topology(
-            &mut cpuid, topology.0, topology.1, topology.2, topology.3, vendor, id,
-        );
+        update_cpuid_topology(&mut cpuid, topology, vendor, id);
         cpuid
     }
 
@@ -2733,7 +2788,7 @@ mod tests {
 
     #[test]
     fn test_kvm_hint_realtime() {
-        fn kvm_features_edx(kvm_hint_realtime: bool) -> u32 {
+        fn kvm_features_edx(kvm_hint_realtime: bool, cpu_vendor: CpuVendor) -> u32 {
             let cpuid = vec![CpuIdEntry {
                 function: 0x4000_0001,
                 ..Default::default()
@@ -2742,6 +2797,7 @@ mod tests {
                 phys_bits: 46,
                 kvm_hyperv: false,
                 kvm_hint_realtime,
+                topology: (1, 1, 1, 1),
                 amx: false,
                 nested: false,
                 cpuid_overrides: Box::new([]),
@@ -2749,14 +2805,17 @@ mod tests {
             let updated = required_common_cpuid_updates(
                 cpuid,
                 &config,
+                cpu_vendor,
                 #[cfg(feature = "kvm")]
                 hypervisor::HypervisorType::Kvm,
             );
             CpuidPatch::get_cpuid_reg(&updated, 0x4000_0001, Some(0), CpuidReg::EDX).unwrap()
         }
 
-        assert_eq!(kvm_features_edx(true), 1 << KVM_HINTS_REALTIME);
-        assert_eq!(kvm_features_edx(false), 0);
+        for cpu_vendor in [CpuVendor::AMD, CpuVendor::Intel] {
+            assert_eq!(kvm_features_edx(true, cpu_vendor), 1 << KVM_HINTS_REALTIME);
+            assert_eq!(kvm_features_edx(false, cpu_vendor), 0);
+        }
     }
 
     /// CPUID with a single register of sub-leaf 0 of `function` set to `value`.
