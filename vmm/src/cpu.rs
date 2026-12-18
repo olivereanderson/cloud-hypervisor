@@ -1187,30 +1187,11 @@ impl CpuManager {
         assert!(!self.cpuid.is_empty());
 
         #[cfg(target_arch = "x86_64")]
-        let topology = self.config.topology.clone().map_or_else(
-            || {
-                (
-                    1_u16,
-                    u16::try_from(self.boot_vcpus()).unwrap(),
-                    1_u16,
-                    1_u16,
-                )
-            },
-            |t| {
-                (
-                    t.threads_per_core,
-                    t.cores_per_die,
-                    t.dies_per_package,
-                    t.packages,
-                )
-            },
-        );
-        #[cfg(target_arch = "x86_64")]
         vcpu.configure(
             boot_setup,
             self.cpuid.clone(),
             self.config.kvm_hyperv,
-            topology,
+            self.config.topology_as_tuple(),
             self.config.nested,
             #[cfg(feature = "igvm")]
             self.igvm_enabled,

@@ -133,6 +133,23 @@ impl Default for CpusConfig {
     }
 }
 
+impl CpusConfig {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn topology_as_tuple(&self) -> (u16, u16, u16, u16) {
+        let boot_vcpus = self.boot_vcpus;
+        self.topology.as_ref().map_or_else(
+            || (1, u16::try_from(boot_vcpus).unwrap(), 1, 1),
+            |t| {
+                (
+                    t.threads_per_core,
+                    t.cores_per_die,
+                    t.dies_per_package,
+                    t.packages,
+                )
+            },
+        )
+    }
+}
 pub const DEFAULT_NUM_PCI_SEGMENTS: u16 = 1;
 pub fn default_platformconfig_num_pci_segments() -> u16 {
     DEFAULT_NUM_PCI_SEGMENTS
